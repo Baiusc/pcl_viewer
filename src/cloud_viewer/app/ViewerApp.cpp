@@ -339,6 +339,14 @@ void ViewerApp::setupInteraction()
     ui_.addButton("Angle: Beta", 0.610, 0.735, 0.140, kButtonHeight,
                   [this] { toggleHorizontalAngleScheme(); });
 
+    // 设备标定回写：把本机 calib 目录的同名文件通过 SSH 写进 ARM Flash，重启后仍然生效。
+    // 按钮显示名压缩过（这一行右侧只剩 0.25 宽），日志与实现里用完整方法名
+    // rewrite_ys_calibration_by_ssh / rewrite_ys_encoder_angle_by_ssh。
+    ui_.addButton("Calib->Flash", 0.752, 0.735, 0.118, kButtonHeight,
+                  [this] { rewriteYsCalibrationBySsh(); });
+    ui_.addButton("Encoder->Flash", 0.880, 0.735, 0.118, kButtonHeight,
+                  [this] { rewriteYsEncoderAngleBySsh(); });
+
     // 面选择：F1..F4 独立开关，任意组合；All 一键全开。
     for (int index = 0; index < 4; ++index)
     {
@@ -1206,7 +1214,8 @@ echo CENTER_UPDATED="$old:$old_port"-"$expected:$expected_port"
 ///   · 基准配置在 /run/lidar-data/lidar/config/ys_conf.ini（不再有 /etc/ys_conf.ini）；
 ///   · mgrd 每次拉起 you_see 都会用「基准配置 + 用户设置」重新生成
 ///     /run/lidar/manager/ys_conf.ini，所以必须校验运行期配置，而不是写完文件就算成功；
-///   · 重启走 /usr/libexec/lidar/lidar-service restart，不能再去 kill /root/you_see。
+///   · 重启走 jtag-prepare + jtag-resume（干净停采再起）；不能用 `lidar-service restart`，
+///     它只 stop 不 quiesce，会把设备打进 FAULT；也不能再去 kill /root/you_see。
 static bool prepareBetaTargetMgrd(const std::string &ip, std::uint16_t dataPort,
                                   const std::string &password, std::string &message,
                                   std::string &deviceMode, std::string &resolution)
@@ -1250,8 +1259,15 @@ old_port=$(awk -F '"' '/^[[:space:]]*center_data_port[[:space:]]*=/{n++; v=$2} E
 [ -n "$old" ] || { echo CONFIG_INVALID; exit 1; }
 [ -n "$old_port" ] || { echo PORT_CONFIG_INVALID; exit 1; }
 if [ "$old" = "$expected" ] && [ "$old_port" = "$expected_port" ]; then
-  echo CENTER_UNCHANGED="$old:$old_port"
-  exit 0
+  # 基准配置对，不代表 mgrd 真的按它推流：运行期配置可能是上一次生成的残留。
+  # 实测遇到过 base=...:50007 而 runtime=...:50001，PC 端于是只等流、永远等不到。
+  rt_ip=$(awk -F '"' '/^[[:space:]]*center_ip[[:space:]]*=/{n++; v=$2} END{if(n==1) print v}' "$runtime" 2>/dev/null || true)
+  rt_port=$(awk -F '"' '/^[[:space:]]*center_data_port[[:space:]]*=/{n++; v=$2} END{if(n==1) print v}' "$runtime" 2>/dev/null || true)
+  if [ "$rt_ip" = "$expected" ] && [ "$rt_port" = "$expected_port" ]; then
+    echo CENTER_UNCHANGED="$old:$old_port"
+    exit 0
+  fi
+  echo "RUNTIME_STALE=${rt_ip}:${rt_port}"
 fi
 backup=$(mktemp /tmp/cv_center_backup.XXXXXX)
 tmp=$(mktemp /tmp/cv_center_new.XXXXXX)
@@ -1262,10 +1278,13 @@ awk -v ip="$expected" -v port="$expected_port" '
 {print}' "$conf" > "$tmp"
 cp "$tmp" "$conf"
 rm -f "$tmp"
-/usr/libexec/lidar/lidar-service restart >/tmp/cv_lidar_restart.log 2>&1 || true
+# 必须走 jtag-prepare/resume 停采再起：`lidar-service restart` 只 stop 不 quiesce，
+# 采集模块不卸载会让 mgrd 把 desired_mode 清成 0 并死锁在 FAULT（见固件文档 §8.2）。
+/usr/libexec/lidar/lidar-service jtag-prepare >/tmp/cv_lidar_restart.log 2>&1 || true
+/usr/libexec/lidar/lidar-service jtag-resume >>/tmp/cv_lidar_restart.log 2>&1 || true
 # mgrd 生成运行期配置 + 拉起 you_see 需要几秒，按实际生效结果判定成败。
 i=0
-while [ "$i" -lt 20 ]; do
+while [ "$i" -lt 40 ]; do
   now_ip=$(awk -F '"' '/^[[:space:]]*center_ip[[:space:]]*=/{n++; v=$2} END{if(n==1) print v}' "$runtime" 2>/dev/null || true)
   now_port=$(awk -F '"' '/^[[:space:]]*center_data_port[[:space:]]*=/{n++; v=$2} END{if(n==1) print v}' "$runtime" 2>/dev/null || true)
   if [ "$now_ip" = "$expected" ] && [ "$now_port" = "$expected_port" ]; then
@@ -1279,7 +1298,8 @@ done
 # 超时恢复原配置并重启，避免留下一个指向错误上位机的雷达。
 cp "$backup" "$conf"
 rm -f "$backup"
-/usr/libexec/lidar/lidar-service restart >/dev/null 2>&1 || true
+/usr/libexec/lidar/lidar-service jtag-prepare >/dev/null 2>&1 || true
+/usr/libexec/lidar/lidar-service jtag-resume >/dev/null 2>&1 || true
 echo TARGET_APPLY_FAILED
 tail -n 3 /tmp/cv_lidar_restart.log 2>/dev/null || true
 exit 1
@@ -1306,8 +1326,9 @@ exit 1
     return true;
 }
 
-/// 新版固件重启：交给 lidar-service（封装 lidar_mgrd 的停止/重拉），
+/// 新版固件重启：交给 lidar-service 的 jtag-prepare/jtag-resume（干净停采 + 重拉），
 /// 再用 mgrctl status 确认真的回到 COMMITTED，而不是只看命令退出码。
+/// 注意不能用 `lidar-service restart`：它只 stop 不 quiesce，容易把设备打进 FAULT。
 static bool restartLidarServiceOn(const std::string &ip, const std::string &password,
                                   const std::string &knownHosts, std::string &message)
 {
@@ -1316,14 +1337,15 @@ sock=/run/lidar/control.sock
 ctl=/run/lidar-data/lidar/current/bin/lidar_mgrctl
 before=""
 if [ -x "$ctl" ]; then before=$("$ctl" "$sock" status 2>/dev/null | sed -n 's/.*"pid":\([0-9-]*\).*/\1/p' || true); fi
-if ! /usr/libexec/lidar/lidar-service restart >/tmp/cv_lidar_restart.log 2>&1; then
+/usr/libexec/lidar/lidar-service jtag-prepare >/tmp/cv_lidar_restart.log 2>&1 || true
+if ! /usr/libexec/lidar/lidar-service jtag-resume >>/tmp/cv_lidar_restart.log 2>&1; then
   echo RESTART_FAILED
   tail -n 3 /tmp/cv_lidar_restart.log 2>/dev/null || true
   exit 1
 fi
 i=0
 st=""
-while [ "$i" -lt 25 ]; do
+while [ "$i" -lt 40 ]; do
   st=$("$ctl" "$sock" status 2>/dev/null || true)
   case "$st" in
     *'"phase":"COMMITTED"'*)
@@ -2113,6 +2135,621 @@ void ViewerApp::restartBetaProcess()
     }
     updateHud();
     renderer_.render();
+}
+
+namespace
+{
+
+/// 设备端标定文件的三元组：本机 calib 目录里的名字、设备上"当前生效"的绝对路径、
+/// 以及 lidar-storage 的子命令。calibration 与 encoder-angle 是两个不同子命令，
+/// 传错会把内容提交到另一个文件名下（见 /usr/libexec/lidar/lidar-storage 的 save_file）。
+struct BetaCalibTarget
+{
+    const char *tag;       ///< 日志标签，与按钮同名
+    const char *localName; ///< 本机 calib 目录里的文件名
+    const char *ramPath;   ///< 设备 /run 下的路径（boot-copy 自 jffs2，即 Flash 当前版本）
+    const char *saveKind;  ///< lidar-storage save 的子命令
+};
+
+const BetaCalibTarget kBetaCalibIni{"rewrite_ys_calibration_by_ssh", "ys_calibration.ini",
+                                    "/run/lidar-data/lidar/calibration/ys_calibration.ini",
+                                    "calibration"};
+const BetaCalibTarget kBetaEncoderCsv{"rewrite_ys_encoder_angle_by_ssh", "ys_encoder_angle.csv",
+                                      "/run/lidar-data/lidar/calibration/ys_encoder_angle.csv",
+                                      "encoder-angle"};
+
+/// 标定文件只有几 KB，自己实现 base64 足够：既不引第三方库，也避免把二进制字节
+/// 直接塞进 plink 的 stdin（控制字符会被 shell 吞掉）。
+std::string base64Encode(const std::vector<char> &data)
+{
+    static const char table[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve(((data.size() + 2) / 3) * 4);
+    std::size_t index = 0;
+    for (; index + 2 < data.size(); index += 3)
+    {
+        const unsigned int value = (static_cast<unsigned char>(data[index]) << 16) |
+                                   (static_cast<unsigned char>(data[index + 1]) << 8) |
+                                   static_cast<unsigned char>(data[index + 2]);
+        out.push_back(table[(value >> 18) & 0x3F]);
+        out.push_back(table[(value >> 12) & 0x3F]);
+        out.push_back(table[(value >> 6) & 0x3F]);
+        out.push_back(table[value & 0x3F]);
+    }
+    const std::size_t rest = data.size() - index;
+    if (rest == 1)
+    {
+        const unsigned int value = static_cast<unsigned char>(data[index]) << 16;
+        out.push_back(table[(value >> 18) & 0x3F]);
+        out.push_back(table[(value >> 12) & 0x3F]);
+        out += "==";
+    }
+    else if (rest == 2)
+    {
+        const unsigned int value = (static_cast<unsigned char>(data[index]) << 16) |
+                                   (static_cast<unsigned char>(data[index + 1]) << 8);
+        out.push_back(table[(value >> 18) & 0x3F]);
+        out.push_back(table[(value >> 12) & 0x3F]);
+        out.push_back(table[(value >> 6) & 0x3F]);
+        out.push_back('=');
+    }
+    return out;
+}
+
+bool base64Decode(const std::string &text, std::vector<char> &out)
+{
+    static const char alphabet[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    int lookup[256];
+    for (int &slot : lookup)
+    {
+        slot = -1;
+    }
+    for (int i = 0; i < 64; ++i)
+    {
+        lookup[static_cast<unsigned char>(alphabet[i])] = i;
+    }
+
+    unsigned int accumulator = 0;
+    int bits = 0;
+    for (char ch : text)
+    {
+        if (std::isspace(static_cast<unsigned char>(ch)))
+        {
+            continue;
+        }
+        if (ch == '=')
+        {
+            break;
+        }
+        const int value = lookup[static_cast<unsigned char>(ch)];
+        if (value < 0)
+        {
+            return false;
+        }
+        accumulator = (accumulator << 6) | static_cast<unsigned int>(value);
+        bits += 6;
+        if (bits >= 8)
+        {
+            bits -= 8;
+            out.push_back(static_cast<char>((accumulator >> bits) & 0xFF));
+        }
+    }
+    return true;
+}
+
+/// 取出 ###BEGIN### / ###END### 之间的内容；标记缺失时返回空串。
+std::string extractMarkedBlock(const std::string &text, const std::string &begin,
+                               const std::string &end)
+{
+    const std::size_t from = text.find(begin);
+    if (from == std::string::npos)
+    {
+        return {};
+    }
+    const std::size_t start = from + begin.size();
+    const std::size_t stop = text.find(end, start);
+    if (stop == std::string::npos)
+    {
+        return {};
+    }
+    return text.substr(start, stop - start);
+}
+
+/// 本机标定源文件的位置。
+///
+/// 优先 calib 根目录下的同名文件（用户手放的那份）。Select Calib 导入的目录标定包
+/// 会落在 calib/<包名>/ 里，所以根目录没有时再向下找一层：只有一个候选就用它，
+/// 多个候选取最近修改的那份，并在 note 里写明实际路径，避免"以为写的是 A 实际是 B"。
+std::filesystem::path resolveLocalCalibrationSource(const std::filesystem::path &directory,
+                                                    const std::string &name, std::string &note)
+{
+    std::error_code statusError;
+    const auto direct = directory / name;
+    if (std::filesystem::is_regular_file(direct, statusError))
+    {
+        note = direct.string();
+        return direct;
+    }
+
+    struct Candidate
+    {
+        std::filesystem::path path;
+        std::filesystem::file_time_type stamp;
+    };
+    std::vector<Candidate> candidates;
+    std::error_code iterateError;
+    for (const auto &entry : std::filesystem::directory_iterator(directory, iterateError))
+    {
+        std::error_code entryError;
+        if (!entry.is_directory(entryError))
+        {
+            continue;
+        }
+        const auto candidate = entry.path() / name;
+        if (!std::filesystem::is_regular_file(candidate, entryError))
+        {
+            continue;
+        }
+        std::error_code timeError;
+        const auto stamp = std::filesystem::last_write_time(candidate, timeError);
+        candidates.push_back({candidate, timeError ? std::filesystem::file_time_type{} : stamp});
+    }
+    if (candidates.empty())
+    {
+        note.clear();
+        return {};
+    }
+    std::sort(candidates.begin(), candidates.end(),
+              [](const Candidate &a, const Candidate &b) { return a.stamp > b.stamp; });
+    note = candidates.front().path.string();
+    if (candidates.size() > 1)
+    {
+        note += "（calib 下有 " + std::to_string(candidates.size()) + " 份候选，取最新修改的）";
+    }
+    return candidates.front().path;
+}
+
+std::string readWholeFile(const std::filesystem::path &path, bool &ok)
+{
+    std::ifstream input(path, std::ios::binary);
+    if (!input)
+    {
+        ok = false;
+        return {};
+    }
+    std::ostringstream buffer;
+    buffer << input.rdbuf();
+    ok = true;
+    return buffer.str();
+}
+
+/// 生成「base64 上传 -> 覆盖 RAM -> lidar-storage save」的远端脚本。
+/// 失败时把 RAM 还原成写入前内容，避免留下「RAM 新、Flash 旧」的中间态。
+///
+/// 停采/恢复用 `jtag-prepare` + `jtag-resume` 这一对，**不能用 `lidar-service restart`**：
+/// restart 只做 stop + start，stop 阶段 you_see 状态机会报
+/// `硬件停采尚未实现：回收应用线程后必须由平台适配器执行 recover`，
+/// 采集内核模块（yousee_lidar）没被卸载、FPGA 仍处在上次采集状态，
+/// 于是下一次 start 的启动校验连败，最终 phase=FAULT（desired_mode 被清成 0 后死锁）。
+/// jtag-prepare 会在 stop 之后再跑 `lidar-platform-beta quiesce`（停电机 + rmmod 采集模块），
+/// jtag-resume 清掉 fpga-jtag-state 再 start（重新 insmod），实测每次都 COMMITTED。
+std::string buildPushScript(const std::string &ramPath, const std::string &saveKind,
+                            const std::string &payload)
+{
+    std::string script;
+    script += "set -u\n";
+    script += "RAM=" + shellQuote(ramPath) + "\n";
+    script += "SVC=/usr/libexec/lidar/lidar-service\n";
+    script += "STAGE=/tmp/cloud_viewer_calib\n";
+
+    // 1) 干净停采。失败就别动设备，且把服务恢复回去。
+    script += "if ! $SVC jtag-prepare; then\n";
+    script += "  echo '###PREPARE_FAILED###'\n";
+    script += "  $SVC jtag-resume >/dev/null 2>&1 || true\n";
+    script += "  exit 1\n";
+    script += "fi\n";
+    script += "echo '###PREPARED###'\n";
+
+    // 2) 之后任何一步失败都必须 jtag-resume，否则设备就停在停采状态。
+    script += "fail() { echo \"$1\"; $SVC jtag-resume >/dev/null 2>&1 || true; exit 1; }\n";
+    script += "rm -rf \"$STAGE\" || fail '###STAGE_FAILED###'\n";
+    script += "mkdir -p \"$STAGE\" || fail '###STAGE_FAILED###'\n";
+    script += "cat > \"$STAGE/new.b64\" <<'CV_B64_EOF'\n";
+    script += payload;
+    script += "\nCV_B64_EOF\n";
+    script += "base64 -d \"$STAGE/new.b64\" > \"$STAGE/new.file\" || fail '###DECODE_FAILED###'\n";
+    // 先取到变量再打印：把 `< "$STAGE/new.file"` 直接塞进 echo 的双引号里时，
+    // 命令替换内的反斜杠转义会被 busybox sh 重新解释，wc 打不出字节数。
+    script += "UPLOADED=$(wc -c < \"$STAGE/new.file\")\n";
+    script += "echo \"###UPLOADED_SIZE=$UPLOADED###\"\n";
+    script += "cp -f \"$RAM\" \"$STAGE/orig.file\" 2>/dev/null || true\n";
+    script += "cp -f \"$STAGE/new.file\" \"$RAM\" || fail '###COPY_FAILED###'\n";
+    script += "sync\n";
+
+    // 3) 提交 Flash；失败则 RAM 回滚 + 恢复服务。
+    script += "if ! /usr/libexec/lidar/lidar-storage save " + shellQuote(saveKind) + " \"$RAM\"; then\n";
+    script += "  echo '###SAVE_FAILED###'\n";
+    script += "  cp -f \"$STAGE/orig.file\" \"$RAM\" 2>/dev/null || true\n";
+    script += "  $SVC jtag-resume >/dev/null 2>&1 || true\n";
+    script += "  exit 1\n";
+    script += "fi\n";
+    script += "SAVED=$(md5sum \"$RAM\" | cut -d' ' -f1)\n";
+    script += "echo \"###SAVED_MD5=$SAVED###\"\n";
+
+    // 4) 恢复服务（重新 insmod + 启动 you_see）。
+    script += "if $SVC jtag-resume; then echo '###RESUME_OK###'; else echo '###RESUME_FAILED###'; fi\n";
+    return script;
+}
+
+/// 清掉 lidar_mgrd 的故障状态并重启：FAULT 的恢复次数与故障标志记在 tmpfs 的
+/// state.json 里，且失败时 desired_mode 会被写成 0（非法值），下次启动若还读它就会
+/// 继续失败形成死锁。删掉 state.json 后 mgrd 会回落到 manager.json 的 initial_work_mode。
+std::string buildFaultRecoverScript()
+{
+    std::string script;
+    script += "set -u\n";
+    script += "S=/run/lidar-data/lidar/state/state.json\n";
+    script += "if [ -f \"$S\" ]; then\n";
+    script += "  cp -f \"$S\" \"/tmp/state.fault.$(date +%s).json\" 2>/dev/null || true\n";
+    script += "  rm -f \"$S\"\n";
+    script += "  echo '###STATE_CLEARED###'\n";
+    script += "fi\n";
+    // FAULT 时服务已经是 down（pid=0），此时直接 restart 最稳：start 会清掉 down 标记并
+    // 重新拉起 mgrd，读不到 state.json 就用 manager.json 里的 initial_work_mode。
+    script += "if /usr/libexec/lidar/lidar-service restart >/dev/null 2>&1; then\n";
+    script += "  echo '###RESTART_OK###'\n";
+    script += "else\n";
+    script += "  echo '###RESTART_FAILED###'\n";
+    script += "fi\n";
+    return script;
+}
+
+} // namespace
+
+bool ViewerApp::rewriteDeviceFileBySsh(const char *tag, const char *localName,
+                                       const char *ramPath, const char *saveKind)
+{
+    const std::string logTag(tag);
+    // 目标优先级与 Restart you_see 一致：最近操作 > 当前连接 > 搜索结果第一台。
+    std::string ip = lastDeviceIp_;
+    if (ip.empty() && betaStream_)
+    {
+        ip = betaStream_->config().radarIp;
+    }
+    if (ip.empty() && !discoveredDevices_.empty())
+    {
+        ip = discoveredDevices_.front().ip;
+    }
+    if (ip.empty())
+    {
+        logUi(logTag, "请先 Search 或连接一台设备", false);
+        return false;
+    }
+
+    // 1) 本机源文件必须存在：只从 calib 目录（含其一级子目录）取，
+    //    不接受临时路径，避免"写错目录还以为成功"。
+    std::string sourceNote;
+    const auto localPath = resolveLocalCalibrationSource(calibrationDirectory(), localName, sourceNote);
+    std::error_code sizeError;
+    const auto localSize = std::filesystem::file_size(localPath, sizeError);
+    if (localPath.empty() || sizeError || localSize == 0)
+    {
+        logUi(logTag,
+              "本机标定目录里没有可用的 " + std::string(localName) + "：" +
+                  calibrationDirectory().string() + "（先把文件放到该目录，或用 Select Calib 导入）",
+              false);
+        return false;
+    }
+    if (localSize > 256u * 1024u)
+    {
+        logUi(logTag, "本机文件异常大（" + std::to_string(static_cast<unsigned long long>(localSize)) +
+                          " 字节），已中止",
+              false);
+        return false;
+    }
+
+    const std::string password = betaSshPassword();
+    if (password.empty())
+    {
+        logUi(logTag,
+              "未配置 Beta SSH 密码（CV_BETA_SSH_PASS 或 ~/.config/cloud_viewer/beta_ssh.conf）",
+              false);
+        return false;
+    }
+    const std::string knownHosts = betaKnownHostsPath();
+    std::string keyMessage;
+    if (!ensureKnownHostsReady(knownHosts, keyMessage))
+    {
+        logUi(logTag, keyMessage, false);
+        return false;
+    }
+
+    logUi(logTag, ip + " <- " + sourceNote + "（" +
+                      std::to_string(static_cast<unsigned long long>(localSize)) + " 字节），设备侧 " +
+                      ramPath);
+    updateHud();
+    renderer_.render();
+
+    std::string sshMessage;
+    if (!ensureSshReady(ip, sshMessage))
+    {
+        logUi(logTag, sshMessage, false);
+        updateHud();
+        renderer_.render();
+        return false;
+    }
+    logUi(logTag, sshMessage);
+
+    // FAULT 的恢复次数与故障标志记在 tmpfs 的 state.json 里，删掉再 restart 就重新初始化。
+    // 抽成 lambda 供「内容一致」「写入后未 COMMITTED」两处复用。
+    auto recoverFault = [&](const std::string &reason) -> bool
+    {
+        LidarServiceStatus probe;
+        if (!queryLidarService(ip, lidarServiceHttpPort(), probe) || probe.phase != "FAULT")
+        {
+            return true;
+        }
+        logUi(logTag, reason + "：检测到 phase=FAULT，正在清故障状态并重启（不清就永远卡在 FAULT）");
+        std::string recoverOutput;
+        if (!runBetaSsh(ip, password, knownHosts, buildFaultRecoverScript(), "", recoverOutput) ||
+            recoverOutput.find("###RESTART_OK###") == std::string::npos)
+        {
+            logUi(logTag, "清故障状态/重启失败：" + betaSshFailureReason(recoverOutput), false);
+            return false;
+        }
+        LidarServiceStatus after;
+        bool reachable = queryLidarService(ip, lidarServiceHttpPort(), after);
+        for (int attempt = 0; reachable && !after.committed() && attempt < 8; ++attempt)
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+            reachable = queryLidarService(ip, lidarServiceHttpPort(), after);
+        }
+        if (reachable && after.committed())
+        {
+            logUi(logTag, "故障已恢复：phase=COMMITTED，work_mode=" +
+                              std::to_string(after.actualMode));
+            return true;
+        }
+        logUi(logTag,
+              "清故障后仍未 COMMITTED（" +
+                  (reachable ? after.describe() : std::string("状态接口不可达")) + "）",
+              false);
+        return false;
+    };
+
+    // 2) 先把本机内容读进内存：「设备内容是否与待下发相同」的判断与上传都要用它。
+    bool fileOk = false;
+    const std::string localBody = readWholeFile(localPath, fileOk);
+    if (!fileOk)
+    {
+        logUi(logTag, "读取本机文件失败: " + localPath.string(), false);
+        updateHud();
+        renderer_.render();
+        return false;
+    }
+
+    // 3) 先备份：把设备当前版本取回，落到 calib/<名字>.bak（固定名覆盖，只留最近一份）。
+    //    单独一次 SSH，保证"备份失败就不动设备"。
+    std::string backupScript;
+    backupScript += "set -eu\n";
+    backupScript += "RAM=" + shellQuote(ramPath) + "\n";
+    backupScript += "if [ ! -s \"$RAM\" ]; then echo '###NO_ORIGINAL###'; exit 0; fi\n";
+    backupScript += "echo '###BEGIN_ORIGINAL_B64###'\n";
+    backupScript += "base64 \"$RAM\"\n";
+    backupScript += "echo '###END_ORIGINAL_B64###'\n";
+
+    std::string backupOutput;
+    if (!runBetaSsh(ip, password, knownHosts, backupScript, "", backupOutput))
+    {
+        logUi(logTag, "读取设备当前版本失败: " + betaSshFailureReason(backupOutput), false);
+        updateHud();
+        renderer_.render();
+        return false;
+    }
+
+    const std::string originalBlock =
+        extractMarkedBlock(backupOutput, "###BEGIN_ORIGINAL_B64###", "###END_ORIGINAL_B64###");
+    std::vector<char> original;
+    if (originalBlock.empty())
+    {
+        if (backupOutput.find("###NO_ORIGINAL###") == std::string::npos)
+        {
+            logUi(logTag, "设备当前文件内容解析失败，已中止（设备未被修改）", false);
+            updateHud();
+            renderer_.render();
+            return false;
+        }
+        logUi(logTag, "设备上原本没有该文件，跳过备份");
+    }
+    else if (!base64Decode(originalBlock, original) || original.empty())
+    {
+        logUi(logTag, "设备当前文件解码失败，已中止（设备未被修改）", false);
+        updateHud();
+        renderer_.render();
+        return false;
+    }
+
+    const auto backupPath = calibrationDirectory() / (std::string(localName) + ".bak");
+
+    // 3.1) 设备内容与待下发一致 -> 什么都不做。
+    //      这条规则是为了防「重复点按钮把唯一的好备份冲成坏版本」：设备上躺着的已经是
+    //      这次要写的内容时，再备份一次只会污染 .bak，写 Flash + restart 也纯属白折腾。
+    const bool sameAsDevice = !original.empty() && original.size() == localBody.size() &&
+                              std::equal(original.begin(), original.end(), localBody.begin());
+    if (sameAsDevice)
+    {
+        logUi(logTag, "设备当前内容与待下发完全一致（" + std::to_string(original.size()) +
+                          " 字节），跳过备份与写入；" + backupPath.filename().string() +
+                          " 保留的是更早的有效版本");
+        recoverFault("内容一致，无需写入");
+        updateHud();
+        renderer_.render();
+        return true;
+    }
+
+    // 3.2) 备份：覆盖 .bak 前先把上一份存成 .bak.keep。若设备上此刻躺着的恰好是坏版本，
+    //      单靠 .bak 会把好版本冲掉（本次事故就是这么丢的），多留一层才救得回来。
+    {
+        std::error_code existsError;
+        if (std::filesystem::is_regular_file(backupPath, existsError))
+        {
+            std::error_code copyError;
+            std::filesystem::copy_file(backupPath, backupPath.string() + ".keep",
+                                       std::filesystem::copy_options::overwrite_existing,
+                                       copyError);
+        }
+        std::ofstream backup(backupPath, std::ios::binary | std::ios::trunc);
+        backup.write(original.data(), static_cast<std::streamsize>(original.size()));
+        backup.close();
+        if (!backup)
+        {
+            logUi(logTag, "写入备份失败: " + backupPath.string() + "（设备未被修改）", false);
+            updateHud();
+            renderer_.render();
+            return false;
+        }
+        logUi(logTag, "已备份设备当前版本 -> " + backupPath.string() + "（" +
+                          std::to_string(original.size()) + " 字节），上一份另存为 " +
+                          backupPath.filename().string() + ".keep");
+    }
+
+    // 4) 上传并写入：RAM 覆盖 -> lidar-storage 提交 Flash -> restart 让 you_see 重新读标定。
+    //    任何一步失败都把 RAM 还原成写入前的内容，避免留下"RAM 新、Flash 旧"的中间态。
+    const std::string payload =
+        base64Encode(std::vector<char>(localBody.begin(), localBody.end()));
+
+    std::string script = buildPushScript(ramPath, saveKind, payload);
+
+    std::string output;
+    const bool commandOk = runBetaSsh(ip, password, knownHosts, script, "", output);
+    lastDeviceIp_ = ip;
+
+    if (output.find("###PREPARE_FAILED###") != std::string::npos)
+    {
+        logUi(logTag,
+              "干净停采失败（lidar-service jtag-prepare），设备未被修改；"
+              "多半是采集内核模块被占用，稍后重试或先点 Restart you_see",
+              false);
+        updateHud();
+        renderer_.render();
+        return false;
+    }
+
+    if (output.find("###SAVE_FAILED###") != std::string::npos)
+    {
+        logUi(logTag,
+              "提交 Flash 失败（lidar-storage save " + std::string(saveKind) +
+                  "），RAM 已还原，Flash 未改变，服务已恢复",
+              false);
+        updateHud();
+        renderer_.render();
+        return false;
+    }
+
+    // 长度校验：base64 传输被截断时 base64 -d 不报错，只能靠字节数发现。
+    const std::string sizeBlock = extractMarkedBlock(output, "###UPLOADED_SIZE=", "###");
+    if (sizeBlock.empty())
+    {
+        logUi(logTag, "设备未回报写入字节数，判定失败: " + betaSshFailureReason(output), false);
+        updateHud();
+        renderer_.render();
+        return false;
+    }
+    const unsigned long long uploaded = std::strtoull(sizeBlock.c_str(), nullptr, 10);
+    if (uploaded != static_cast<unsigned long long>(localSize))
+    {
+        logUi(logTag,
+              "写入长度不一致（本机 " + std::to_string(static_cast<unsigned long long>(localSize)) +
+                  " / 设备 " + std::to_string(uploaded) + "），已中止",
+              false);
+        updateHud();
+        renderer_.render();
+        return false;
+    }
+
+    const std::string savedMd5 = extractMarkedBlock(output, "###SAVED_MD5=", "###");
+    logUi(logTag, "已写入设备并提交 Flash：md5=" + (savedMd5.empty() ? "未知" : savedMd5) + "，大小=" +
+                      std::to_string(uploaded) + " 字节");
+
+    if (output.find("###RESUME_FAILED###") != std::string::npos)
+    {
+        logUi(logTag, "标定已进 Flash，但 jtag-resume 失败（服务未起来），请点 Restart you_see", false);
+        updateHud();
+        renderer_.render();
+        return false;
+    }
+    if (!commandOk && output.find("###RESUME_OK###") == std::string::npos)
+    {
+        logUi(logTag, "SSH 执行异常: " + betaSshFailureReason(output), false);
+        updateHud();
+        renderer_.render();
+        return false;
+    }
+
+    // 5) 用管理接口确认 restart 真的落到 COMMITTED：restart 后是 STOPPING/STARTING 的过渡态，
+    //    直接读一次往往还不是终态，所以先轮询最多约 6 秒。
+    LidarServiceStatus status;
+    bool haveStatus = queryLidarService(ip, lidarServiceHttpPort(), status);
+    for (int attempt = 0; haveStatus && !status.committed() && status.phase != "FAULT" &&
+                          attempt < 8;
+         ++attempt)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(700));
+        haveStatus = queryLidarService(ip, lidarServiceHttpPort(), status);
+    }
+
+    // 5.1) 落到 FAULT 就当场救：清 state.json 再 restart，不用用户手工 SSH、更不用断电。
+    if (haveStatus && status.phase == "FAULT")
+    {
+        logUi(logTag, "写入后进入 FAULT（" + status.error + "），正在尝试自动恢复", false);
+        if (recoverFault("写入后进入 FAULT"))
+        {
+            logUi(logTag, "标定已进 Flash，服务已回到 COMMITTED；PC 端需重新 Connect Radar 收流");
+            updateHud();
+            renderer_.render();
+            return true;
+        }
+        logUi(logTag, "自动恢复失败，设备仍在 FAULT。回滚方式：把 " + backupPath.string() +
+                          " 拷成本机 " + std::string(localName) + " 后再点一次按钮，"
+                          "或手工删 /run/lidar-data/lidar/state/state.json 后 restart",
+              false);
+        updateHud();
+        renderer_.render();
+        return false;
+    }
+
+    // 5.2) 非 FAULT 但没收敛，多半还在过渡态：标定已经落盘，重启一次通常就好。
+    if (haveStatus && status.committed())
+    {
+        logUi(logTag, "生效确认：phase=COMMITTED，work_mode=" + std::to_string(status.actualMode) +
+                          "；PC 端需要重新 Connect Radar 才会重新握手收流");
+    }
+    else
+    {
+        logUi(logTag,
+              "已提交 Flash 并触发 restart，但管理接口未确认 COMMITTED（" +
+                  (haveStatus ? status.describe() : std::string("状态接口不可达")) +
+                  "）；标定本身已持久化，可稍后点 Restart you_see 复查",
+              false);
+    }
+
+    updateHud();
+    renderer_.render();
+    return true;
+}
+
+void ViewerApp::rewriteYsCalibrationBySsh()
+{
+    rewriteDeviceFileBySsh(kBetaCalibIni.tag, kBetaCalibIni.localName, kBetaCalibIni.ramPath,
+                           kBetaCalibIni.saveKind);
+}
+
+void ViewerApp::rewriteYsEncoderAngleBySsh()
+{
+    rewriteDeviceFileBySsh(kBetaEncoderCsv.tag, kBetaEncoderCsv.localName,
+                           kBetaEncoderCsv.ramPath, kBetaEncoderCsv.saveKind);
 }
 
 void ViewerApp::rebuildDeviceButtons()

@@ -103,6 +103,16 @@ private:
     void updateCalibTableFromDirectory();
     /// 切换原始点云水平角的解算方案：Beta（查表+面起始角）/ Alpha（编码盘差分+帧中点基准）。
     void toggleHorizontalAngleScheme();
+    /// rewrite_ys_calibration_by_ssh：把 calib 目录的 ys_calibration.ini 写入设备 Flash。
+    /// 流程：先把设备当前版本取回存成 *.bak（只留最近一份），再上传覆盖并提交到
+    /// jffs2 第三分区（lidar-storage save calibration），最后 restart lidar_mgrd。
+    void rewriteYsCalibrationBySsh();
+    /// rewrite_ys_encoder_angle_by_ssh：同上，对象是 ys_encoder_angle.csv
+    /// （lidar-storage 的子命令是 encoder-angle，不能和 calibration 混用）。
+    void rewriteYsEncoderAngleBySsh();
+    /// 两个按钮的共同实现：tag 只用于日志，ramPath/saveKind 由调用方给出。
+    bool rewriteDeviceFileBySsh(const char *tag, const char *localName, const char *ramPath,
+                                const char *saveKind);
     /// 连接成功后确立型号，并据此调整与设备型号相关的按钮显隐。
     void setActiveRadarModel(RadarModel model);
     void updateModelDependentUi();
